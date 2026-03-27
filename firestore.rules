@@ -1,0 +1,99 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    /**
+     * FIRESTORE SECURITY RULES DOCUMENTATION
+     *
+     * Core Philosophy:
+     * This ruleset implements a dual-layered security model: strict path-based ownership for core 
+     * user profiles and field-based ownership for professional teacher profiles. It prioritizes 
+     * "Authorization Independence" by using denormalized fields to ensure rules are performant 
+     * and do not require cross-document lookups (get() calls).
+     *
+     * Data Structure:
+     * 1. /users/{userId}: Private profile data where the document ID is the Firebase Auth UID.
+     * 2. /teachers/{teacherId}: Professional directory data with global read access and 
+     *    owner-restricted write access.
+     *
+     * Key Security Decisions:
+     * - User profiles (/users) are strictly private; only the authenticated owner can read or write.
+     * - Teacher profiles (/teachers) are public for reading (Teacher Directory) but restricted to 
+     *   the specific linked user for creation, updates, and deletion.
+     * - Relational Integrity: On document creation, the rules enforce that the internal 
+     *   ownership fields (id/userId) must match the authenticated user's identity.
+     * - Prototyping Mode: Schema validation is omitted to allow rapid iteration, focusing 
+     *   exclusively on robust authorization and relational consistency.
+     */
+
+    // --- GLOBAL HELPER FUNCTIONS ---
+
+    /** Checks if the request is from an authenticated user. */
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    /** Checks if the authenticated user's UID matches the provided userId (Path-based). */
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    /** Checks if the authenticated user's UID matches the existing document's owner ID (Data-based). */
+    function isDataOwner(ownerId) {
+      return isSignedIn() && request.auth.uid == ownerId;
+    }
+
+    /** Combines ownership and existence check for updates and deletes on path-scoped data. */
+    function isExistingOwner(userId) {
+      return resource != null && isOwner(userId);
+    }
+
+    // --- COLLECTION RULES ---
+
+    /**
+     * @description Rules for private user profile data. Access is strictly path-based.
+     * @path /users/{userId}
+     * @allow (get) request.auth.uid == 'user123' fetching /users/user123
+     * @deny (list) request.auth.uid == 'user456' attempting to list /users
+     * @principle Restricts access to a user's own data tree based on the Document ID.
+     */
+    match /users/{userId} {
+      allow get, list: if isOwner(userId);
+      
+      allow create: if isOwner(userId) 
+                    && request.resource.data.id == userId;
+      
+      allow update: if isExistingOwner(userId) 
+                    && request.resource.data.id == resource.data.id;
+      
+      allow delete: if isExistingOwner(userId);
+    }
+
+    /**
+     * @description Rules for teacher profiles. Supports a public directory with owner-only writes.
+     * @path /teachers/{teacherId}
+     * @allow (get, list) Anonymous or authenticated users viewing the teacher directory.
+     * @allow (update) Authenticated user 'user789' updating a teacher doc where userId == 'user789'.
+     * @deny (create) User 'abc' trying to set 'userId' to 'xyz' in the document data.
+     * @principle Enforces owner-only writes using a denormalized ownership field while allowing public reads.
+     */
+    match /teachers/{teacherId} {
+      // Global read access for the Teachers Directory as per reasoning
+      allow get, list: if true;
+
+      allow create: if isSignedIn() 
+                    && request.resource.data.userId == request.auth.uid;
+
+      allow update: if resource != null 
+                    && isDataOwner(resource.data.userId) 
+                    && request.resource.data.userId == resource.data.userId;
+
+      allow delete: if resource != null 
+                    && isDataOwner(resource.data.userId);
+    }
+
+  }
+}
+
+// NOTE: Prototyping Mode Active. Schema and data type validations are excluded to facilitate 
+// development speed. Security focus remains strictly on Authorization and Relational Integrity.
